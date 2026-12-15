@@ -60,13 +60,20 @@ impl ProtobufDescriptor {
         Ok(ProtobufDescriptor { pool })
     }
     pub fn get_message_names(&self) -> Vec<String> {
-        self.pool
-            .all_messages()
+        self.get_messages()
+            .into_iter()
             .map(|message| message.full_name().to_string())
             .collect()
     }
+    /// All messages, those of the source first and then the imported ones.
+    /// Callers take the first message as the schema's primary type, while
+    /// the pool itself lists imported files before the source.
     pub fn get_messages(&self) -> Vec<MessageDescriptor> {
-        self.pool.all_messages().collect()
+        let (source, imported): (Vec<_>, Vec<_>) = self
+            .pool
+            .all_messages()
+            .partition(|message| message.parent_file().name() == SOURCE_FILE_NAME);
+        source.into_iter().chain(imported).collect()
     }
     pub fn get_message_by_name(&self, message_name: &str) -> Option<MessageDescriptor> {
         self.pool.get_message_by_name(message_name)
@@ -560,11 +567,29 @@ impl ProtobufDescriptor {
     /// let json_schema = ProtobufDescriptor::message_descriptor_to_json_schema(&msg_descriptor);
     /// ```
     pub fn message_descriptor_to_json_schema(descriptor: &MessageDescriptor) -> serde_json::Value {
+        Self::message_to_json_schema(descriptor, &mut Vec::new())
+    }
+
+    /// `visiting` holds the messages being expanded, so a recursive message
+    /// (directly or through others) ends as a plain object instead of
+    /// expanding forever.
+    fn message_to_json_schema(
+        descriptor: &MessageDescriptor,
+        visiting: &mut Vec<MessageDescriptor>,
+    ) -> serde_json::Value {
+        if let Some(schema) = Self::well_known_json_schema(descriptor) {
+            return schema;
+        }
+        if visiting.contains(descriptor) {
+            return serde_json::json!({"type": "object"});
+        }
+        visiting.push(descriptor.clone());
+
         let mut properties = serde_json::Map::new();
         let mut required_fields = Vec::new();
 
         for field in descriptor.fields() {
-            let field_schema = Self::field_to_json_schema(&field);
+            let field_schema = Self::field_to_json_schema(&field, visiting);
             properties.insert(field.json_name().to_string(), field_schema);
 
             // Proto3: all fields are optional by default, except for explicitly required
@@ -576,6 +601,7 @@ impl ProtobufDescriptor {
                 required_fields.push(field.json_name().to_string());
             }
         }
+        visiting.pop();
 
         let mut schema = serde_json::json!({
             "type": "object",
@@ -594,13 +620,31 @@ impl ProtobufDescriptor {
         schema
     }
 
+    /// The JSON forms of the dynamic JSON types. Their messages refer to each
+    /// other, and their JSON mapping is not their field structure.
+    fn well_known_json_schema(descriptor: &MessageDescriptor) -> Option<serde_json::Value> {
+        match descriptor.full_name() {
+            "google.protobuf.Struct" => Some(serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": true
+            })),
+            "google.protobuf.Value" => Some(serde_json::json!({})),
+            "google.protobuf.ListValue" => Some(serde_json::json!({"type": "array", "items": {}})),
+            _ => None,
+        }
+    }
+
     /// Convert Protobuf FieldDescriptor to JSON Schema
-    fn field_to_json_schema(field: &prost_reflect::FieldDescriptor) -> serde_json::Value {
+    fn field_to_json_schema(
+        field: &prost_reflect::FieldDescriptor,
+        visiting: &mut Vec<MessageDescriptor>,
+    ) -> serde_json::Value {
         if field.is_list() {
             // Repeated field -> array
             return serde_json::json!({
                 "type": "array",
-                "items": Self::kind_to_json_schema(&field.kind())
+                "items": Self::kind_to_json_schema(&field.kind(), visiting)
             });
         }
 
@@ -615,7 +659,7 @@ impl ProtobufDescriptor {
                 {
                     return serde_json::json!({
                         "type": "object",
-                        "additionalProperties": Self::kind_to_json_schema(&value_field.kind())
+                        "additionalProperties": Self::kind_to_json_schema(&value_field.kind(), visiting)
                     });
                 }
             }
@@ -626,11 +670,14 @@ impl ProtobufDescriptor {
             });
         }
 
-        Self::kind_to_json_schema(&field.kind())
+        Self::kind_to_json_schema(&field.kind(), visiting)
     }
 
     /// Convert Protobuf Kind to JSON Schema type
-    fn kind_to_json_schema(kind: &prost_reflect::Kind) -> serde_json::Value {
+    fn kind_to_json_schema(
+        kind: &prost_reflect::Kind,
+        visiting: &mut Vec<MessageDescriptor>,
+    ) -> serde_json::Value {
         match kind {
             prost_reflect::Kind::Double | prost_reflect::Kind::Float => {
                 serde_json::json!({"type": "number"})
@@ -653,8 +700,7 @@ impl ProtobufDescriptor {
                 serde_json::json!({"type": "string", "format": "byte"})
             }
             prost_reflect::Kind::Message(msg_desc) => {
-                // Nested message -> recursively convert
-                Self::message_descriptor_to_json_schema(msg_desc)
+                Self::message_to_json_schema(msg_desc, visiting)
             }
             prost_reflect::Kind::Enum(enum_desc) => {
                 // Enum -> string with enum values
@@ -981,6 +1027,94 @@ message TestArg {
                 "description": "test desc:\n あいうえお",
                 "tags": ["tag1", "tag2"]
             })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_get_messages_lists_source_messages_before_imported_ones() -> Result<()> {
+        let descriptor = ProtobufDescriptor::new(
+            r#"
+            syntax = "proto3";
+            import "google/protobuf/struct.proto";
+            message ToolArgs {
+              message Nested { int64 limit = 1; }
+              google.protobuf.Struct arguments = 1;
+              Nested nested = 2;
+            }
+            message Second { string name = 1; }
+            "#,
+        )?;
+        let names = descriptor.get_message_names();
+        assert_eq!(names[..3], ["ToolArgs", "ToolArgs.Nested", "Second"]);
+        assert!(names.iter().any(|name| name == "google.protobuf.Struct"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_message_descriptor_to_json_schema_maps_struct_types() -> Result<()> {
+        let descriptor = ProtobufDescriptor::new(
+            r#"
+            syntax = "proto3";
+            import "google/protobuf/struct.proto";
+            message ToolArgs {
+              google.protobuf.Struct arguments = 1;
+              repeated google.protobuf.Struct items = 2;
+              google.protobuf.Value any = 3;
+              google.protobuf.ListValue list = 4;
+            }
+            "#,
+        )?;
+        let message = descriptor.get_message_by_name("ToolArgs").unwrap();
+
+        let json_schema = ProtobufDescriptor::message_descriptor_to_json_schema(&message);
+
+        let props = json_schema["properties"].as_object().unwrap();
+        let object = serde_json::json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": true
+        });
+        assert_eq!(props["arguments"], object);
+        assert_eq!(
+            props["items"],
+            serde_json::json!({"type": "array", "items": object})
+        );
+        assert_eq!(props["any"], serde_json::json!({}));
+        assert_eq!(
+            props["list"],
+            serde_json::json!({"type": "array", "items": {}})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_message_descriptor_to_json_schema_stops_at_recursive_messages() -> Result<()> {
+        let descriptor = ProtobufDescriptor::new(
+            r#"
+            syntax = "proto3";
+            message Tree {
+              string name = 1;
+              repeated Tree children = 2;
+              Leaf leaf = 3;
+            }
+            message Leaf { Tree owner = 1; int32 size = 2; }
+            "#,
+        )?;
+        let message = descriptor.get_message_by_name("Tree").unwrap();
+
+        let json_schema = ProtobufDescriptor::message_descriptor_to_json_schema(&message);
+
+        let props = &json_schema["properties"];
+        assert_eq!(props["name"]["type"], "string");
+        assert_eq!(
+            props["children"]["items"],
+            serde_json::json!({"type": "object"})
+        );
+        assert_eq!(props["leaf"]["properties"]["size"]["type"], "integer");
+        assert_eq!(
+            props["leaf"]["properties"]["owner"],
+            serde_json::json!({"type": "object"})
         );
         Ok(())
     }
