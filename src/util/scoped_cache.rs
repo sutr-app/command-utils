@@ -91,8 +91,6 @@ macro_rules! cache_ok {
 mod tests {
     use super::*;
     use anyhow::Result;
-    use std::time::Duration;
-    use tokio::time::sleep;
 
     #[tokio::test]
     async fn test_scoped_cache() {
@@ -133,7 +131,8 @@ mod tests {
         let value = with_cache(|cache| async move {
             let key = "key";
             cache!(cache, key, async {
-                sleep(Duration::from_secs(1)).await; // Heavy computation
+                // An await point, as in a real computation.
+                tokio::task::yield_now().await;
                 "value"
             })
         })
@@ -175,7 +174,8 @@ mod tests {
             let key2 = "key2";
             cache!(cache, key1, async {
                 cache!(cache, key2, async {
-                    sleep(Duration::from_secs(1)).await; // Heavy computation
+                    // An await point, as in a real computation.
+                    tokio::task::yield_now().await;
                     "value"
                 })
             })
