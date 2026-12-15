@@ -53,16 +53,10 @@ pub struct ProtobufDescriptor {
 // Per protobuf spec, map entry message always has key=1 and value=2
 const MAP_VALUE_FIELD_NUMBER: u32 = 2;
 
-/// Well-known types whose JSON form is any JSON value, not their field
-/// structure; their messages also refer to each other.
-const DYNAMIC_JSON_TYPES: [&str; 3] = [
-    "google.protobuf.Struct",
-    "google.protobuf.Value",
-    "google.protobuf.ListValue",
-];
-
+/// Struct, Value and ListValue: their JSON form is any JSON value, not their
+/// field structure, and their messages refer to each other.
 fn is_dynamic_json_type(descriptor: &MessageDescriptor) -> bool {
-    DYNAMIC_JSON_TYPES.contains(&descriptor.full_name())
+    ProtobufDescriptor::well_known_json_schema(descriptor).is_some()
 }
 
 impl ProtobufDescriptorLoader for ProtobufDescriptor {}
@@ -430,14 +424,14 @@ impl ProtobufDescriptor {
         descriptor: &MessageDescriptor,
         json_value: &serde_json::Value,
     ) -> Option<serde_json::Value> {
-        let serde_json::Value::Object(map) = json_value else {
-            return None;
-        };
         // The caller's own JSON: matching it against the type's fields would
         // rewrite user strings that happen to look like enum values.
         if is_dynamic_json_type(descriptor) {
             return None;
         }
+        let serde_json::Value::Object(map) = json_value else {
+            return None;
+        };
         Self::normalize_map_entries(map, |key, value| {
             let field = descriptor
                 .get_field_by_json_name(key)
@@ -637,7 +631,7 @@ impl ProtobufDescriptor {
         schema
     }
 
-    /// The JSON Schema of each of `DYNAMIC_JSON_TYPES`.
+    /// The JSON Schema of each dynamic JSON type (Struct, Value, ListValue).
     fn well_known_json_schema(descriptor: &MessageDescriptor) -> Option<serde_json::Value> {
         match descriptor.full_name() {
             "google.protobuf.Struct" => Some(serde_json::json!({
@@ -1554,8 +1548,6 @@ message TestArg {
         Ok(())
     }
 
-    // A Struct holds the caller's own JSON, so its field structure must not be
-    // read into it: "null_value" here is user data, not a NullValue enum.
     #[test]
     fn test_normalize_enum_leaves_struct_contents_unchanged() -> Result<()> {
         let proto = r#"
