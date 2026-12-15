@@ -214,6 +214,10 @@ pub trait Tracing {
         global::tracer(app_name).start_with_context(span_name, &parent_cx)
     }
 
+    /// Only the message is rendered into the `request` attribute: the metadata
+    /// carries credentials (such as an auth token header) that must never reach a
+    /// trace backend. The metadata is still read for the parent context and the
+    /// `request.path` attribute.
     fn trace_request<T: Debug>(
         name: &'static str,
         span_name: &'static str,
@@ -225,7 +229,7 @@ pub trait Tracing {
 
         span.set_attribute(KeyValue::new("service.name", name));
         span.set_attribute(KeyValue::new("service.method", span_name));
-        if let Some(payload) = render_payload(request) {
+        if let Some(payload) = render_payload(request.get_ref()) {
             span.set_attribute(KeyValue::new("request", payload));
         }
 
@@ -250,7 +254,9 @@ pub trait Tracing {
         span.end();
     }
 
-    // Helper function for tracing gRPC client operations with custom request and context injection
+    /// Traces a gRPC client call and injects the trace context into its metadata.
+    /// As in [`Tracing::trace_request`], only the message is rendered into the
+    /// `input.value` attribute; the metadata is still sent unchanged.
     fn trace_grpc_client_with_request<D, F, Fut, T>(
         context: Option<Context>,
         name: &'static str,
@@ -271,7 +277,7 @@ pub trait Tracing {
                 KeyValue::new("service.name", name),
                 KeyValue::new("rpc.method", method_name),
             ];
-            if let Some(payload) = render_payload(&request_data) {
+            if let Some(payload) = render_payload(request_data.get_ref()) {
                 attributes.push(KeyValue::new("input.value", payload));
             }
             let span =
@@ -423,5 +429,157 @@ mod tests {
         let out = render_bounded(&Chunks(&["あ", "い", ", x"]), 4).unwrap();
         // total = 3 + 3 + 3 = 9 bytes; kept = "あ" (3) → dropped 6
         assert_eq!(out, "あ…(truncated 6 bytes)");
+    }
+
+    mod spans {
+        use super::super::Tracing;
+        use opentelemetry::global;
+        use opentelemetry_sdk::propagation::TraceContextPropagator;
+        use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
+        use std::sync::LazyLock;
+
+        const TOKEN: &str = "private-auth-token";
+        const PARENT_TRACE_ID: &str = "0123456789abcdef0123456789abcdef";
+        const PARENT_SPAN_ID: &str = "0123456789abcdef";
+
+        struct Traced;
+        impl Tracing for Traced {}
+
+        /// Installed once and never replaced: `global::tracer(name)` reads the
+        /// global provider at call time, so tests running in parallel must share
+        /// one provider and tell their spans apart by instrumentation scope.
+        /// The ignored tests under `src/tests/` replace the global provider via
+        /// `tracing_init`, so running them in the same process
+        /// (`--include-ignored`) breaks these tests.
+        static HARNESS: LazyLock<(InMemorySpanExporter, SdkTracerProvider)> = LazyLock::new(|| {
+            let exporter = InMemorySpanExporter::default();
+            let provider = SdkTracerProvider::builder()
+                .with_simple_exporter(exporter.clone())
+                .build();
+            global::set_tracer_provider(provider.clone());
+            global::set_text_map_propagator(TraceContextPropagator::new());
+            (exporter, provider)
+        });
+
+        fn install() {
+            LazyLock::force(&HARNESS);
+        }
+
+        fn finished_spans(scope: &str) -> Vec<SpanData> {
+            let (exporter, provider) = &*HARNESS;
+            provider.force_flush().unwrap();
+            exporter
+                .get_finished_spans()
+                .unwrap()
+                .into_iter()
+                .filter(|span| span.instrumentation_scope.name() == scope)
+                .collect()
+        }
+
+        fn attribute(span: &SpanData, key: &str) -> Option<String> {
+            span.attributes
+                .iter()
+                .find(|kv| kv.key.as_str() == key)
+                .map(|kv| kv.value.to_string())
+        }
+
+        fn request_with_auth() -> tonic::Request<&'static str> {
+            let mut request = tonic::Request::new("public body");
+            request
+                .metadata_mut()
+                .insert("jobworkerp-auth", TOKEN.parse().unwrap());
+            request
+        }
+
+        fn assert_body_without_metadata(rendered: &str) {
+            assert!(rendered.contains("public body"), "{rendered}");
+            assert!(!rendered.contains(TOKEN), "{rendered}");
+            assert!(!rendered.contains("jobworkerp-auth"), "{rendered}");
+        }
+
+        #[test]
+        fn trace_request_omits_metadata_but_keeps_parent_and_path() {
+            const SCOPE: &str = "trace_request_omits_metadata";
+            install();
+            let mut request = request_with_auth();
+            let metadata = request.metadata_mut();
+            metadata.insert("path", "/v1/jobs".parse().unwrap());
+            metadata.insert(
+                "traceparent",
+                format!("00-{PARENT_TRACE_ID}-{PARENT_SPAN_ID}-01")
+                    .parse()
+                    .unwrap(),
+            );
+
+            // Dropping the span ends it, which exports it.
+            drop(Traced::trace_request(SCOPE, "method", &request));
+
+            let spans = finished_spans(SCOPE);
+            assert_eq!(spans.len(), 1, "{spans:?}");
+            let span = &spans[0];
+            assert_body_without_metadata(&attribute(span, "request").expect("request attribute"));
+            assert_eq!(attribute(span, "request.path").as_deref(), Some("/v1/jobs"));
+            assert_eq!(span.span_context.trace_id().to_string(), PARENT_TRACE_ID);
+            assert_eq!(span.parent_span_id.to_string(), PARENT_SPAN_ID);
+        }
+
+        #[test]
+        fn trace_request_without_metadata_renders_body_only() {
+            const SCOPE: &str = "trace_request_without_metadata";
+            install();
+
+            drop(Traced::trace_request(
+                SCOPE,
+                "method",
+                &tonic::Request::new("public body"),
+            ));
+
+            let spans = finished_spans(SCOPE);
+            assert_eq!(spans.len(), 1, "{spans:?}");
+            assert_eq!(
+                attribute(&spans[0], "request").as_deref(),
+                Some("\"public body\"")
+            );
+            assert_eq!(attribute(&spans[0], "request.path"), None);
+        }
+
+        #[tokio::test]
+        async fn grpc_client_span_omits_metadata_but_the_request_still_carries_it() {
+            const SCOPE: &str = "grpc_client_omits_metadata";
+            install();
+
+            let sent = Traced::trace_grpc_client_with_request(
+                None,
+                SCOPE,
+                "span",
+                "method",
+                request_with_auth(),
+                |request| {
+                    let metadata = request.metadata().clone();
+                    async move { Ok(metadata) }
+                },
+            )
+            .await
+            .unwrap();
+
+            let spans = finished_spans(SCOPE);
+            assert_eq!(spans.len(), 1, "{spans:?}");
+            let span = &spans[0];
+            assert_body_without_metadata(
+                &attribute(span, "input.value").expect("input.value attribute"),
+            );
+            assert_eq!(
+                sent.get("jobworkerp-auth").and_then(|v| v.to_str().ok()),
+                Some(TOKEN)
+            );
+            let traceparent = sent
+                .get("traceparent")
+                .and_then(|v| v.to_str().ok())
+                .expect("injected traceparent");
+            assert!(
+                traceparent.contains(&span.span_context.trace_id().to_string()),
+                "{traceparent}"
+            );
+        }
     }
 }

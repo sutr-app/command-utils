@@ -71,5 +71,6 @@ sudachi = ["dep:sudachi"]
 vibrato = ["dep:vibrato", "dep:zstd"]
 
 [dev-dependencies]
+opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 itertools = { version = "0.15" }
 uuid = { version = "1", features = ["v4"] }
