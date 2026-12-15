@@ -53,6 +53,18 @@ pub struct ProtobufDescriptor {
 // Per protobuf spec, map entry message always has key=1 and value=2
 const MAP_VALUE_FIELD_NUMBER: u32 = 2;
 
+/// Well-known types whose JSON form is any JSON value, not their field
+/// structure; their messages also refer to each other.
+const DYNAMIC_JSON_TYPES: [&str; 3] = [
+    "google.protobuf.Struct",
+    "google.protobuf.Value",
+    "google.protobuf.ListValue",
+];
+
+fn is_dynamic_json_type(descriptor: &MessageDescriptor) -> bool {
+    DYNAMIC_JSON_TYPES.contains(&descriptor.full_name())
+}
+
 impl ProtobufDescriptorLoader for ProtobufDescriptor {}
 impl ProtobufDescriptor {
     pub fn new(proto_string: &str) -> Result<Self> {
@@ -421,6 +433,11 @@ impl ProtobufDescriptor {
         let serde_json::Value::Object(map) = json_value else {
             return None;
         };
+        // The caller's own JSON: matching it against the type's fields would
+        // rewrite user strings that happen to look like enum values.
+        if is_dynamic_json_type(descriptor) {
+            return None;
+        }
         Self::normalize_map_entries(map, |key, value| {
             let field = descriptor
                 .get_field_by_json_name(key)
@@ -620,8 +637,7 @@ impl ProtobufDescriptor {
         schema
     }
 
-    /// The JSON forms of the dynamic JSON types. Their messages refer to each
-    /// other, and their JSON mapping is not their field structure.
+    /// The JSON Schema of each of `DYNAMIC_JSON_TYPES`.
     fn well_known_json_schema(descriptor: &MessageDescriptor) -> Option<serde_json::Value> {
         match descriptor.full_name() {
             "google.protobuf.Struct" => Some(serde_json::json!({
@@ -1535,6 +1551,28 @@ message TestArg {
         let out = roundtrip_json(proto, "Msg", &input)?;
         assert_eq!(out["role"], "SYSTEM");
         assert_eq!(out["text"], "hello");
+        Ok(())
+    }
+
+    // A Struct holds the caller's own JSON, so its field structure must not be
+    // read into it: "null_value" here is user data, not a NullValue enum.
+    #[test]
+    fn test_normalize_enum_leaves_struct_contents_unchanged() -> Result<()> {
+        let proto = r#"
+        syntax = "proto3";
+        import "google/protobuf/struct.proto";
+        enum Role { UNSPECIFIED = 0; SYSTEM = 1; }
+        message Msg { Role role = 1; google.protobuf.Struct data = 2; }
+        "#;
+        let data = serde_json::json!({
+            "fields": {"a": {"null_value": "null_value", "nullValue": "nullValue"}}
+        });
+        let input = serde_json::json!({"role": "system", "data": data});
+
+        let out = roundtrip_json(proto, "Msg", &input)?;
+
+        assert_eq!(out["role"], "SYSTEM");
+        assert_eq!(out["data"], data);
         Ok(())
     }
 
