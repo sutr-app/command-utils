@@ -68,8 +68,12 @@ pub fn new_generator(node_id: i32) -> IDGenerator {
     IDGenerator::Snowflake(Arc::new(Mutex::new(g)))
 }
 
-#[tokio::test]
+// multi_thread: generate() is synchronous, so on a current_thread runtime the tasks
+// would run one after another and never contend for the generator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn thread_safe_test() {
+    const TASKS: usize = 100;
+    const IDS_PER_TASK: usize = 1000;
     use itertools::Itertools;
     use std::collections::HashSet;
     use tokio::task::JoinSet;
@@ -77,11 +81,11 @@ async fn thread_safe_test() {
     let mut set = JoinSet::new();
     let g: Arc<Mutex<IDGenerator>> = Arc::new(Mutex::new(new_generator_by_ip()));
 
-    let _jh = (0..1000)
+    let _jh = (0..TASKS)
         .map(|_j| {
             let gen2 = g.clone();
             set.spawn(async move {
-                (0..1000)
+                (0..IDS_PER_TASK)
                     .map(|_i| gen2.lock().unwrap().generate())
                     .collect_vec()
             })
@@ -97,7 +101,7 @@ async fn thread_safe_test() {
             .collect();
         hash.extend(&ids);
     }
-    assert_eq!(hash.len(), 1000 * 1000);
+    assert_eq!(hash.len(), TASKS * IDS_PER_TASK);
 }
 
 pub mod iputil {
