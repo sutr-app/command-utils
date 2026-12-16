@@ -1,7 +1,7 @@
 //! Resolve proto `import` statements by inlining imported definitions.
 //!
 //! The JobWorkerP plugin system requires each proto string to be
-//! self-contained (no `import`), with the first `message` being the primary
+//! self-contained (only well-known types may be imported), with the first `message` being the primary
 //! type. This module provides [`resolve_proto_imports`] which takes a main
 //! proto and its imports (path→content pairs), strips import lines, and
 //! appends the imported definitions after the main content so the primary
