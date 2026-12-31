@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -6,7 +6,9 @@ use std::{
     hash::{DefaultHasher, Hasher},
 };
 
+use crate::util::config_loader::ConfigLoader;
 use crate::util::datetime;
+use crate::util::env_reader::EnvReader;
 
 // 新規追加: 階層的チャンキング機能
 pub mod chunking;
@@ -14,7 +16,6 @@ pub mod chunking;
 #[cfg(any(feature = "sudachi", feature = "vibrato"))]
 pub mod reading;
 
-// for deserialize from env
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct SentenceSplitterCreator {
     pub max_buf_length: Option<usize>,
@@ -50,9 +51,7 @@ impl SentenceSplitterCreator {
         }
     }
     pub fn new_by_env() -> Result<Self> {
-        envy::prefixed("SENTENCE_SPLITTER_")
-            .from_env::<SentenceSplitterCreator>()
-            .context("cannot read SENTENCE_SPLITTER settings from env:")
+        SentenceSplitterCreatorLoader::load_from_env()
     }
     pub fn create(&self) -> Result<SentenceSplitter> {
         let max_buf_length = self.max_buf_length.unwrap_or(Self::DEFAULT_MAX_LENGTH);
@@ -91,6 +90,23 @@ impl SentenceSplitterCreator {
             force,
             parenthese_pairs,
             rev_parentheses,
+        })
+    }
+}
+
+/// Reads [`SentenceSplitterCreator`] from the variables `SENTENCE_SPLITTER_*`. An empty list of
+/// characters differs from none, which stands for the default one.
+pub struct SentenceSplitterCreatorLoader;
+
+impl ConfigLoader for SentenceSplitterCreatorLoader {
+    type Loaded = Result<SentenceSplitterCreator>;
+
+    fn load(env: &EnvReader) -> Result<SentenceSplitterCreator> {
+        Ok(SentenceSplitterCreator {
+            max_buf_length: env.value("SENTENCE_SPLITTER_MAX_BUF_LENGTH")?,
+            delimiter_chars: env.raw_text("SENTENCE_SPLITTER_DELIMITER_CHARS")?,
+            force: env.raw_text("SENTENCE_SPLITTER_FORCE")?,
+            parenthese_pairs: env.raw_text("SENTENCE_SPLITTER_PARENTHESE_PAIRS")?,
         })
     }
 }
@@ -275,6 +291,58 @@ impl TextUtil {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load<const N: usize>(variables: [(&str, &str); N]) -> Result<SentenceSplitterCreator> {
+        SentenceSplitterCreatorLoader::load(&EnvReader::from_iter(variables))
+    }
+
+    #[test]
+    fn the_settings_of_the_splitter_are_read() {
+        assert_eq!(
+            load([
+                ("SENTENCE_SPLITTER_MAX_BUF_LENGTH", "100"),
+                ("SENTENCE_SPLITTER_DELIMITER_CHARS", "。\n"),
+                ("SENTENCE_SPLITTER_FORCE", "！"),
+                ("SENTENCE_SPLITTER_PARENTHESE_PAIRS", "「」,『』"),
+            ])
+            .unwrap(),
+            SentenceSplitterCreator::new(
+                Some(100),
+                Some("。\n".to_string()),
+                Some("！".to_string()),
+                Some("「」,『』".to_string()),
+            )
+        );
+    }
+
+    #[test]
+    fn the_settings_of_the_splitter_may_be_missing() {
+        assert_eq!(
+            load([]).unwrap(),
+            SentenceSplitterCreator::new(None, None, None, None)
+        );
+    }
+
+    #[test]
+    fn an_empty_list_of_the_splitter_is_not_the_default_one() {
+        let creator = load([
+            ("SENTENCE_SPLITTER_DELIMITER_CHARS", ""),
+            ("SENTENCE_SPLITTER_PARENTHESE_PAIRS", ""),
+        ])
+        .unwrap();
+        let splitter = creator.create().unwrap();
+        assert!(splitter.delemeters.is_empty());
+        assert!(splitter.parenthese_pairs.is_empty());
+    }
+
+    #[test]
+    fn a_length_of_the_splitter_that_cannot_be_read_is_an_error() {
+        let error = load([("SENTENCE_SPLITTER_MAX_BUF_LENGTH", "long")]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("SENTENCE_SPLITTER_MAX_BUF_LENGTH"),
+            "{error:#}"
+        );
+    }
 
     // create test for SentenceSplitterConfig
     #[test]

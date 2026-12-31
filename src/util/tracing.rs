@@ -1,3 +1,5 @@
+use crate::util::config_loader::ConfigLoader;
+use crate::util::env_reader::EnvReader;
 use crate::util::id_generator::iputil;
 use anyhow::{Context, Result};
 use opentelemetry::KeyValue;
@@ -37,7 +39,7 @@ static GLOBAL_TRACER_PROVIDER: OnceCell<SdkTracerProvider> = OnceCell::const_new
 static GLOBAL_LOGGER_PROVIDER: OnceCell<SdkLoggerProvider> = OnceCell::const_new();
 static GLOBAL_METER_PROVIDER: OnceCell<SdkMeterProvider> = OnceCell::const_new();
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, PartialEq)]
 pub struct LoggingConfig {
     pub app_name: Option<String>,
     pub level: Option<String>,
@@ -67,16 +69,44 @@ impl Default for LoggingConfig {
     }
 }
 
+/// Reads [`LoggingConfig`] from the variables `LOG_*`. One that cannot be read is replaced by its
+/// default and reported on the standard error: there is no log yet to write a warning to.
+pub struct LoggingConfigLoader;
+
+impl LoggingConfigLoader {
+    fn or_none<T>(read: Result<Option<T>>) -> Option<T> {
+        read.unwrap_or_else(|e| {
+            eprintln!("{e}; using the default");
+            None
+        })
+    }
+}
+
+impl ConfigLoader for LoggingConfigLoader {
+    type Loaded = LoggingConfig;
+
+    fn load(env: &EnvReader) -> LoggingConfig {
+        let default = LoggingConfig::new();
+        LoggingConfig {
+            app_name: Self::or_none(env.text("LOG_APP_NAME")),
+            level: Self::or_none(env.value::<tracing::Level>("LOG_LEVEL"))
+                .map(|level| level.to_string()),
+            file_name: Self::or_none(env.text("LOG_FILE_NAME")),
+            file_dir: Self::or_none(env.text("LOG_FILE_DIR")),
+            use_json: Self::or_none(env.switch("LOG_USE_JSON")).unwrap_or(default.use_json),
+            use_stdout: Self::or_none(env.switch("LOG_USE_STDOUT")).unwrap_or(default.use_stdout),
+        }
+    }
+}
+
 pub async fn init_from_env_and_filename(
     prefix: impl Into<String>,
     ext: impl Into<String>,
 ) -> Result<()> {
     let log_filename = create_filename_with_ip_postfix(prefix, ext);
-    // no env, use default
-    let conf = load_tracing_config_from_env().unwrap_or_default();
     tracing_init(LoggingConfig {
         file_name: Some(log_filename),
-        ..conf
+        ..LoggingConfigLoader::load_from_env()
     })
     .await
 }
@@ -107,10 +137,9 @@ pub fn create_filename_with_ip_postfix(
     let ip = iputil::resolve_host_ipv4().unwrap_or(*iputil::IP_LOCAL);
     format!("{}_{:x}.{}", prefix.into(), u32::from(ip.ip()), ext.into())
 }
+/// [`LoggingConfigLoader::load_from_env`]. It does not fail, but callers expect a `Result`.
 pub fn load_tracing_config_from_env() -> Result<LoggingConfig> {
-    envy::prefixed("LOG_")
-        .from_env::<LoggingConfig>()
-        .context("cannot read logging config from env:")
+    Ok(LoggingConfigLoader::load_from_env())
 }
 pub async fn tracing_init(conf: LoggingConfig) -> Result<()> {
     let layer = setup_layer_from_logging_config(&conf).await?;
@@ -118,13 +147,7 @@ pub async fn tracing_init(conf: LoggingConfig) -> Result<()> {
     Ok(())
 }
 pub async fn tracing_init_from_env() -> Result<()> {
-    match load_tracing_config_from_env() {
-        Ok(conf) => tracing_init(conf).await,
-        Err(e) => {
-            tracing::warn!("failed to load logging config from env: {:?}", e);
-            Err(e)
-        }
-    }
+    tracing_init(LoggingConfigLoader::load_from_env()).await
 }
 
 // fn zipkin_tracer_from_env(app_service_name: String) -> Result<Tracer> {
@@ -370,15 +393,20 @@ pub async fn setup_layer_from_logging_config(
         .map(|d| PathBuf::from_str(d).context("Invalid log file directory"))
         .unwrap_or(env::current_dir().map_err(|e| e.into()))?;
 
-    let create_file_fn = || {
-        if let Some(file_name) = conf.file_name.as_deref() {
-            std::fs::create_dir_all(&dir).expect("create log file directory:");
-            Some(File::create(dir.join(file_name)).unwrap_or_else(|_| {
-                panic!("create log file to {:?}:", dir.join(file_name).as_os_str())
-            }))
-        } else {
-            None
-        }
+    let log_file = conf
+        .file_name
+        .as_deref()
+        .map(|file_name| {
+            let path = dir.join(file_name);
+            std::fs::create_dir_all(&dir)
+                .and_then(|()| File::create(&path))
+                .with_context(|| format!("cannot create the log file {path:?}"))
+        })
+        .transpose()?;
+    let (json_file, text_file) = if conf.use_json {
+        (log_file, None)
+    } else {
+        (None, log_file)
     };
     let app_service_name = conf
         .app_name
@@ -401,25 +429,17 @@ pub async fn setup_layer_from_logging_config(
             .with(filter)
             .with(env_filter)
             .with(otlp_layer)
-            .with(match create_file_fn() {
-                // for json case
-                Some(f) if conf.use_json => Some(
-                    Layer::new()
-                        .with_writer(f.with_max_level(lv))
-                        .with_ansi(false)
-                        .json(),
-                ),
-                _ => None,
-            })
-            .with(match create_file_fn() {
-                // for not json case
-                Some(f) if !conf.use_json => Some(
-                    Layer::new()
-                        .with_writer(f.with_max_level(lv))
-                        .with_ansi(false),
-                ),
-                _ => None,
-            })
+            .with(json_file.map(|f| {
+                Layer::new()
+                    .with_writer(f.with_max_level(lv))
+                    .with_ansi(false)
+                    .json()
+            }))
+            .with(text_file.map(|f| {
+                Layer::new()
+                    .with_writer(f.with_max_level(lv))
+                    .with_ansi(false)
+            }))
             // .with(remote_tracer.map(|t| tracing_opentelemetry::layer().with_tracer(t)))
             .with(if !conf.use_json && conf.use_stdout {
                 Some(tracing_subscriber::fmt::layer().pretty())
@@ -442,4 +462,166 @@ pub async fn setup_layer_from_logging_config(
 // for simple stdout logging
 pub fn tracing_init_test(level: tracing::Level) {
     let _ = tracing_subscriber::fmt().with_max_level(level).try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load<const N: usize>(variables: [(&str, &str); N]) -> LoggingConfig {
+        LoggingConfigLoader::load(&EnvReader::from_iter(variables))
+    }
+
+    #[test]
+    fn every_log_setting_is_read() {
+        assert_eq!(
+            load([
+                ("LOG_APP_NAME", "app"),
+                ("LOG_LEVEL", "debug"),
+                ("LOG_FILE_NAME", "app.log"),
+                ("LOG_FILE_DIR", "/var/log/app"),
+                ("LOG_USE_JSON", "true"),
+                ("LOG_USE_STDOUT", "false"),
+            ]),
+            LoggingConfig {
+                app_name: Some("app".to_string()),
+                level: Some("DEBUG".to_string()),
+                file_name: Some("app.log".to_string()),
+                file_dir: Some("/var/log/app".to_string()),
+                use_json: true,
+                use_stdout: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_log_setting_that_is_not_set_or_empty_is_the_default() {
+        assert_eq!(load([]), LoggingConfig::new());
+        assert_eq!(
+            load([
+                ("LOG_APP_NAME", ""),
+                ("LOG_LEVEL", ""),
+                ("LOG_FILE_NAME", ""),
+                ("LOG_FILE_DIR", ""),
+                ("LOG_USE_JSON", ""),
+                ("LOG_USE_STDOUT", ""),
+            ]),
+            LoggingConfig::new()
+        );
+    }
+
+    #[test]
+    fn one_log_setting_takes_effect_without_the_others() {
+        assert_eq!(
+            load([("LOG_LEVEL", "warn")]),
+            LoggingConfig {
+                level: Some("WARN".to_string()),
+                ..LoggingConfig::new()
+            }
+        );
+        assert_eq!(
+            load([("LOG_USE_JSON", "1")]),
+            LoggingConfig {
+                use_json: true,
+                ..LoggingConfig::new()
+            }
+        );
+    }
+
+    #[test]
+    fn only_the_log_setting_that_cannot_be_read_is_the_default() {
+        assert_eq!(
+            load([
+                ("LOG_LEVEL", "loud"),
+                ("LOG_FILE_DIR", "logs"),
+                ("LOG_USE_JSON", "yes"),
+                ("LOG_USE_STDOUT", "no"),
+            ]),
+            LoggingConfig {
+                file_dir: Some("logs".to_string()),
+                ..LoggingConfig::new()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn the_log_file_is_json_or_text() {
+        let dir = env::temp_dir().join(format!("command-utils-log-{}", std::process::id()));
+        for use_json in [true, false] {
+            let subscriber = setup_layer_from_logging_config(&LoggingConfig {
+                file_name: Some("app.log".to_string()),
+                file_dir: Some(dir.to_string_lossy().into_owned()),
+                use_json,
+                use_stdout: false,
+                ..LoggingConfig::new()
+            })
+            .await
+            .unwrap();
+            // Only errors pass the filter when RUST_LOG is not set.
+            tracing::subscriber::with_default(subscriber, || tracing::error!("written"));
+            let log = std::fs::read_to_string(dir.join("app.log")).unwrap();
+            assert_eq!(log.lines().count(), 1, "{log}");
+            assert!(log.contains("written"), "{log}");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&log).is_ok(),
+                use_json,
+                "{log}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_log_file_that_cannot_be_created_is_an_error() {
+        let executable = env::current_exe().unwrap();
+        for (dir, name) in [
+            // Below a file there is no directory, and a directory is no file.
+            (executable.join("logs"), "app.log"),
+            (executable.parent().unwrap().to_path_buf(), "."),
+        ] {
+            let error = setup_layer_from_logging_config(&LoggingConfig {
+                file_name: Some(name.to_string()),
+                file_dir: Some(dir.to_string_lossy().into_owned()),
+                ..LoggingConfig::new()
+            })
+            .await
+            .err()
+            .unwrap();
+            assert!(
+                format!("{error:#}").contains(&*dir.to_string_lossy()),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_variable_of_no_concern_need_not_be_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        const NAME: &str = "COMMAND_UTILS_TEST_NOT_UTF8";
+        if env::var_os(NAME).is_some() {
+            assert_eq!(
+                load_tracing_config_from_env().unwrap().level.as_deref(),
+                Some("DEBUG")
+            );
+        } else {
+            // Changing the variables of this process would reach the tests that run beside it.
+            let child = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "util::tracing::tests::a_variable_of_no_concern_need_not_be_utf8",
+                ])
+                .env(NAME, OsStr::from_bytes(b"\xff"))
+                .env("LOG_LEVEL", "debug")
+                .env_remove("LOG_USE_JSON")
+                .env_remove("LOG_USE_STDOUT")
+                .output()
+                .unwrap();
+            let output = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success(), "{output}");
+            assert!(output.contains("1 passed"), "{output}");
+        }
+    }
 }
