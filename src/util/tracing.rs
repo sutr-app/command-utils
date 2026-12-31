@@ -467,9 +467,31 @@ pub fn tracing_init_test(level: tracing::Level) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+
+    /// Set in the process that [`run_in_own_process`] starts.
+    const OWN_PROCESS: &str = "COMMAND_UTILS_TEST_OWN_PROCESS";
 
     fn load<const N: usize>(variables: [(&str, &str); N]) -> LoggingConfig {
         LoggingConfigLoader::load(&EnvReader::from_iter(variables))
+    }
+
+    /// Runs a test of this module in a process of its own with these variables, and without the
+    /// ones of the caller that would change its result. Changing those of this process would reach
+    /// the tests that run beside it.
+    fn run_in_own_process(test: &str, variables: &[(&str, &OsStr)]) {
+        let output = std::process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", &format!("util::tracing::tests::{test}")])
+            .env_remove("LOG_USE_JSON")
+            .env_remove("LOG_USE_STDOUT")
+            .env_remove("RUST_LOG")
+            .env(OWN_PROCESS, "1")
+            .envs(variables.iter().copied())
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{shown}");
+        assert!(shown.contains("1 passed"), "{shown}");
     }
 
     #[test]
@@ -546,20 +568,31 @@ mod tests {
 
     #[tokio::test]
     async fn the_log_file_is_json_or_text() {
-        let dir = env::temp_dir().join(format!("command-utils-log-{}", std::process::id()));
+        if env::var_os(OWN_PROCESS).is_some() {
+            write_a_log_file_in_each_format().await;
+        } else {
+            // The filter also reads RUST_LOG, which could leave the event out.
+            run_in_own_process(
+                "the_log_file_is_json_or_text",
+                &[("RUST_LOG", OsStr::new("error"))],
+            );
+        }
+    }
+
+    async fn write_a_log_file_in_each_format() {
         for use_json in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
             let subscriber = setup_layer_from_logging_config(&LoggingConfig {
                 file_name: Some("app.log".to_string()),
-                file_dir: Some(dir.to_string_lossy().into_owned()),
+                file_dir: Some(dir.path().to_string_lossy().into_owned()),
                 use_json,
                 use_stdout: false,
                 ..LoggingConfig::new()
             })
             .await
             .unwrap();
-            // Only errors pass the filter when RUST_LOG is not set.
             tracing::subscriber::with_default(subscriber, || tracing::error!("written"));
-            let log = std::fs::read_to_string(dir.join("app.log")).unwrap();
+            let log = std::fs::read_to_string(dir.path().join("app.log")).unwrap();
             assert_eq!(log.lines().count(), 1, "{log}");
             assert!(log.contains("written"), "{log}");
             assert_eq!(
@@ -568,7 +601,6 @@ mod tests {
                 "{log}"
             );
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
@@ -597,31 +629,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_variable_of_no_concern_need_not_be_utf8() {
-        use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
-        const NAME: &str = "COMMAND_UTILS_TEST_NOT_UTF8";
-        if env::var_os(NAME).is_some() {
+        if env::var_os(OWN_PROCESS).is_some() {
             assert_eq!(
                 load_tracing_config_from_env().unwrap().level.as_deref(),
                 Some("DEBUG")
             );
         } else {
-            // Changing the variables of this process would reach the tests that run beside it.
-            let child = std::process::Command::new(env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "util::tracing::tests::a_variable_of_no_concern_need_not_be_utf8",
-                ])
-                .env(NAME, OsStr::from_bytes(b"\xff"))
-                .env("LOG_LEVEL", "debug")
-                .env_remove("LOG_USE_JSON")
-                .env_remove("LOG_USE_STDOUT")
-                .output()
-                .unwrap();
-            let output = String::from_utf8_lossy(&child.stdout);
-            assert!(child.status.success(), "{output}");
-            assert!(output.contains("1 passed"), "{output}");
+            run_in_own_process(
+                "a_variable_of_no_concern_need_not_be_utf8",
+                &[
+                    ("COMMAND_UTILS_TEST_NOT_UTF8", OsStr::from_bytes(b"\xff")),
+                    ("LOG_LEVEL", OsStr::new("debug")),
+                ],
+            );
         }
     }
 }
