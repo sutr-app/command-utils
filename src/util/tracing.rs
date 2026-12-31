@@ -393,6 +393,22 @@ pub async fn setup_layer_from_logging_config(
         .map(|d| PathBuf::from_str(d).context("Invalid log file directory"))
         .unwrap_or(env::current_dir().map_err(|e| e.into()))?;
 
+    let app_service_name = conf
+        .app_name
+        .clone()
+        .unwrap_or_else(|| APP_SERVICE_NAME.to_string());
+
+    set_otlp_meter_provider_from_env(app_service_name.clone()).await?;
+    set_otlp_tracer_provider_from_env(app_service_name.clone()).await?;
+    let otlp_layer = create_otlp_logger_provider_layer_from_env(app_service_name.clone()).await;
+    let filter_otel = EnvFilter::new("info")
+        .add_directive("hyper=off".parse().unwrap())
+        .add_directive("h2=off".parse().unwrap());
+    // .add_directive("tonic=off".parse().unwrap())
+    // .add_directive("reqwest=off".parse().unwrap());
+    let otlp_layer = otlp_layer.with_filter(filter_otel);
+
+    // Creating the file empties the log of the last run, so nothing after it may fail.
     let log_file = conf
         .file_name
         .as_deref()
@@ -408,20 +424,6 @@ pub async fn setup_layer_from_logging_config(
     } else {
         (None, log_file)
     };
-    let app_service_name = conf
-        .app_name
-        .clone()
-        .unwrap_or_else(|| APP_SERVICE_NAME.to_string());
-
-    set_otlp_meter_provider_from_env(app_service_name.clone()).await?;
-    set_otlp_tracer_provider_from_env(app_service_name.clone()).await?;
-    let otlp_layer = create_otlp_logger_provider_layer_from_env(app_service_name.clone()).await;
-    let filter_otel = EnvFilter::new("info")
-        .add_directive("hyper=off".parse().unwrap())
-        .add_directive("h2=off".parse().unwrap());
-    // .add_directive("tonic=off".parse().unwrap())
-    // .add_directive("reqwest=off".parse().unwrap());
-    let otlp_layer = otlp_layer.with_filter(filter_otel);
 
     // let remote_tracer = zipkin_tracer_from_env(app_service_name.clone()).ok();
     let subscriber = Box::new(
@@ -624,6 +626,32 @@ mod tests {
                 "{error:#}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_log_file_is_kept_when_the_exporter_cannot_be_built() {
+        if env::var_os(OWN_PROCESS).is_some() {
+            fail_to_build_the_exporter_beside_a_log_file().await;
+        } else {
+            run_in_own_process(
+                "a_log_file_is_kept_when_the_exporter_cannot_be_built",
+                &[("OTLP_ADDR", OsStr::new("not an address"))],
+            );
+        }
+    }
+
+    async fn fail_to_build_the_exporter_beside_a_log_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("app.log");
+        std::fs::write(&log, "of the last run").unwrap();
+        let result = setup_layer_from_logging_config(&LoggingConfig {
+            file_name: Some("app.log".to_string()),
+            file_dir: Some(dir.path().to_string_lossy().into_owned()),
+            ..LoggingConfig::new()
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "of the last run");
     }
 
     #[cfg(unix)]
