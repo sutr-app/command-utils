@@ -30,8 +30,8 @@ impl<T: Copy + Display + PartialOrd> SettingRange<T> {
         self.default
     }
 
-    /// `value` if the range has it. A lower value is to be replaced by the default, a higher one
-    /// by the maximum.
+    /// `value` if the range has it. A lower value, or one without an order such as NaN, is to be
+    /// replaced by the default, a higher one by the maximum.
     pub fn check(&self, value: T) -> Result<T, OutsideOfRange<T>> {
         let (min, max) = (*self.allowed.start(), *self.allowed.end());
         if value < min {
@@ -48,8 +48,15 @@ impl<T: Copy + Display + PartialOrd> SettingRange<T> {
                 limit: max,
                 replacement: max,
             })
-        } else {
+        } else if self.allowed.contains(&value) {
             Ok(value)
+        } else {
+            Err(OutsideOfRange {
+                value,
+                side: "not comparable with",
+                limit: min,
+                replacement: self.default,
+            })
         }
     }
 }
@@ -86,6 +93,20 @@ mod tests {
                 format!("{value} is above 600; using 600")
             );
         }
+    }
+
+    #[test]
+    fn a_value_without_an_order_is_replaced_by_the_default() {
+        let range = SettingRange::new(0.0..=1.0, 0.5);
+        for value in [0.0, 0.25, 1.0] {
+            assert_eq!(range.check(value), Ok(value));
+        }
+        let outside = range.check(f64::NAN).unwrap_err();
+        assert_eq!(outside.replacement, 0.5);
+        assert_eq!(
+            outside.to_string(),
+            "NaN is not comparable with 0; using 0.5"
+        );
     }
 
     #[test]
