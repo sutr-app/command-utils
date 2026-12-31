@@ -393,15 +393,20 @@ pub async fn setup_layer_from_logging_config(
         .map(|d| PathBuf::from_str(d).context("Invalid log file directory"))
         .unwrap_or(env::current_dir().map_err(|e| e.into()))?;
 
-    let create_file_fn = || {
-        if let Some(file_name) = conf.file_name.as_deref() {
-            std::fs::create_dir_all(&dir).expect("create log file directory:");
-            Some(File::create(dir.join(file_name)).unwrap_or_else(|_| {
-                panic!("create log file to {:?}:", dir.join(file_name).as_os_str())
-            }))
-        } else {
-            None
-        }
+    let log_file = conf
+        .file_name
+        .as_deref()
+        .map(|file_name| {
+            let path = dir.join(file_name);
+            std::fs::create_dir_all(&dir)
+                .and_then(|()| File::create(&path))
+                .with_context(|| format!("cannot create the log file {path:?}"))
+        })
+        .transpose()?;
+    let (json_file, text_file) = if conf.use_json {
+        (log_file, None)
+    } else {
+        (None, log_file)
     };
     let app_service_name = conf
         .app_name
@@ -424,25 +429,17 @@ pub async fn setup_layer_from_logging_config(
             .with(filter)
             .with(env_filter)
             .with(otlp_layer)
-            .with(match create_file_fn() {
-                // for json case
-                Some(f) if conf.use_json => Some(
-                    Layer::new()
-                        .with_writer(f.with_max_level(lv))
-                        .with_ansi(false)
-                        .json(),
-                ),
-                _ => None,
-            })
-            .with(match create_file_fn() {
-                // for not json case
-                Some(f) if !conf.use_json => Some(
-                    Layer::new()
-                        .with_writer(f.with_max_level(lv))
-                        .with_ansi(false),
-                ),
-                _ => None,
-            })
+            .with(json_file.map(|f| {
+                Layer::new()
+                    .with_writer(f.with_max_level(lv))
+                    .with_ansi(false)
+                    .json()
+            }))
+            .with(text_file.map(|f| {
+                Layer::new()
+                    .with_writer(f.with_max_level(lv))
+                    .with_ansi(false)
+            }))
             // .with(remote_tracer.map(|t| tracing_opentelemetry::layer().with_tracer(t)))
             .with(if !conf.use_json && conf.use_stdout {
                 Some(tracing_subscriber::fmt::layer().pretty())
@@ -545,6 +542,56 @@ mod tests {
                 ..LoggingConfig::new()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn the_log_file_is_json_or_text() {
+        let dir = env::temp_dir().join(format!("command-utils-log-{}", std::process::id()));
+        for use_json in [true, false] {
+            let subscriber = setup_layer_from_logging_config(&LoggingConfig {
+                file_name: Some("app.log".to_string()),
+                file_dir: Some(dir.to_string_lossy().into_owned()),
+                use_json,
+                use_stdout: false,
+                ..LoggingConfig::new()
+            })
+            .await
+            .unwrap();
+            // Only errors pass the filter when RUST_LOG is not set.
+            tracing::subscriber::with_default(subscriber, || tracing::error!("written"));
+            let log = std::fs::read_to_string(dir.join("app.log")).unwrap();
+            assert_eq!(log.lines().count(), 1, "{log}");
+            assert!(log.contains("written"), "{log}");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&log).is_ok(),
+                use_json,
+                "{log}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_log_file_that_cannot_be_created_is_an_error() {
+        let executable = env::current_exe().unwrap();
+        for (dir, name) in [
+            // Below a file there is no directory, and a directory is no file.
+            (executable.join("logs"), "app.log"),
+            (executable.parent().unwrap().to_path_buf(), "."),
+        ] {
+            let error = setup_layer_from_logging_config(&LoggingConfig {
+                file_name: Some(name.to_string()),
+                file_dir: Some(dir.to_string_lossy().into_owned()),
+                ..LoggingConfig::new()
+            })
+            .await
+            .err()
+            .unwrap();
+            assert!(
+                format!("{error:#}").contains(&*dir.to_string_lossy()),
+                "{error:#}"
+            );
+        }
     }
 
     #[cfg(unix)]
