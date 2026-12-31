@@ -72,4 +72,5 @@ vibrato = ["dep:vibrato", "dep:zstd"]
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 itertools = { version = "0.15" }
+tempfile = "3"
 uuid = { version = "1", features = ["v4"] }
